@@ -1,0 +1,5 @@
+[
+  {"q": "Who is eligible for PM-Kisan?", "must_contain_any": ["farmer", "landholding"]},
+  {"q": "What documents are needed for Ayushman Bharat?", "must_contain_any": ["aadhaar", "card", "document"]},
+  {"q": "Who won the cricket world cup?", "expect_unknown": true}
+]
