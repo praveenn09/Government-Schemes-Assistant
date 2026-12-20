@@ -1,14 +1,35 @@
 
 import os
+import re
 from pathlib import Path
+from uuid import uuid4
 
 import chromadb
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from langchain_core.chat_history import InMemoryChatMessageHistory
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langchain_core.runnables import RunnableLambda
+from langchain_core.runnables.history import RunnableWithMessageHistory
 from openai import OpenAI
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sentence_transformers import SentenceTransformer
+
+from auth import (
+    authenticate_user,
+    create_access_token,
+    create_user,
+    get_current_user,
+    init_auth_db,
+)
+from chat_db import (
+    delete_user_session,
+    get_session_messages,
+    init_chat_db,
+    list_user_sessions,
+    save_chat_turn,
+)
 
 load_dotenv()
 
@@ -67,6 +88,9 @@ RULES
 
 1. SOURCE RESTRICTION
 - Answer ONLY using the numbered context passages.
+- Use recent conversation history only to understand follow-up
+  references (such as "it", "this scheme", or language requests);
+  every factual claim must still come from the numbered passages.
 - Never use outside knowledge or assumptions.
 - Never invent facts, figures, dates, eligibility conditions,
   benefits, documents or application procedures.
@@ -360,57 +384,162 @@ def retrieve(
     return hits
 
 
+# In-memory LangChain chat history store keyed by session_id
+chat_store: dict[str, InMemoryChatMessageHistory] = {}
+
+FOLLOWUP_RE = re.compile(
+    r"\b(it|its|this|that|they|them|their|those|these|same|above|"
+    r"apply|documents?|benefits?|eligibility|eligible|amount|age|"
+    r"limit|deadline|hindi|english|more|details?|summarize|explain)\b",
+    re.IGNORECASE,
+)
+
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def parse_user_session_id(session_id: str) -> tuple[int, str] | None:
+    """Parse 'user-<id>:<raw_session_id>' back into (user_id, raw_session_id)."""
+    if not session_id.startswith("user-") or ":" not in session_id:
+        return None
+    prefix, raw_session = session_id.split(":", 1)
+    try:
+        user_id = int(prefix.removeprefix("user-"))
+    except ValueError:
+        return None
+    return user_id, raw_session
+
+
+def get_session_history(session_id: str) -> InMemoryChatMessageHistory:
+    """Return or hydrate an InMemoryChatMessageHistory for a session."""
+    if session_id not in chat_store:
+        history = InMemoryChatMessageHistory()
+        parsed = parse_user_session_id(session_id)
+        if parsed is not None:
+            user_id, raw_session = parsed
+            for saved in get_session_messages(user_id, raw_session):
+                if saved["role"] == "user":
+                    history.add_user_message(saved["text"])
+                else:
+                    history.add_ai_message(
+                        AIMessage(
+                            content=saved["text"],
+                            additional_kwargs={
+                                "sources": saved["sources"],
+                                "scheme": saved["scheme"],
+                            },
+                        )
+                    )
+        chat_store[session_id] = history
+    return chat_store[session_id]
+
+
+def make_user_session_id(user_id: int, session_id: str | None = None) -> str:
+    clean_session = (session_id or "default").strip() or "default"
+    return f"user-{user_id}:{clean_session}"
+
+
+def infer_history_context(
+    history: list[BaseMessage],
+) -> tuple[str | None, str | None]:
+    """Find the most recent grounded scheme and user question from history."""
+    for idx in range(len(history) - 1, -1, -1):
+        msg = history[idx]
+        if isinstance(msg, AIMessage) and msg.additional_kwargs.get("sources"):
+            prev_scheme = msg.additional_kwargs.get("scheme")
+            prev_question = None
+            for back_idx in range(idx - 1, -1, -1):
+                if isinstance(history[back_idx], HumanMessage):
+                    prev_question = str(history[back_idx].content)
+                    break
+            return prev_scheme, prev_question
+    return None, None
+
+
+def format_history_for_prompt(
+    history: list[BaseMessage], max_messages: int = 6
+) -> str:
+    """Format recent chat history turns for the LLM prompt."""
+    if not history:
+        return ""
+
+    lines = []
+    for msg in history[-max_messages:]:
+        if isinstance(msg, HumanMessage):
+            lines.append(f"User: {msg.content}")
+        elif isinstance(msg, AIMessage):
+            lines.append(f"Assistant: {msg.content}")
+    return "\n".join(lines)
+
+
 # Generate answer using Groq
-def generate_answer(question: str, context: str):
+def generate_answer(
+    question: str,
+    context: str,
+    history: list[BaseMessage] | None = None,
+):
+    history_block = format_history_for_prompt(history or [])
+    prompt_parts = []
+    if history_block:
+        prompt_parts.append(f"Recent conversation:\n{history_block}")
+    prompt_parts.append(f"Context passages:\n{context}")
+    prompt_parts.append(f"User question: {question}")
 
     response = client.responses.create(
-
         model=GROQ_MODEL,
-
         instructions=SYSTEM_PROMPT,
-
-        input=(
-            f"Context passages:\n{context}\n\n"
-            f"User question: {question}"
-        )
+        input="\n\n".join(prompt_parts),
     )
 
     return response.output_text or NOT_FOUND
 
-# Main RAG answer function
-def answer(question: str, scheme: str | None = None):
 
-    # Detect or normalize scheme
-    scheme = normalize_scheme(scheme) if scheme else detect_scheme(question)
+def _run_rag_turn(inputs: dict) -> AIMessage:
+    question: str = inputs["question"]
+    explicit_scheme: str | None = inputs.get("scheme")
+    history: list[BaseMessage] = inputs.get("history", [])
+
+    # Detect or normalize scheme; fall back to prior conversation on follow-ups
+    scheme = (
+        normalize_scheme(explicit_scheme)
+        if explicit_scheme
+        else detect_scheme(question)
+    )
+    retrieval_query = question
+
+    if not scheme and history and FOLLOWUP_RE.search(question):
+        inferred_scheme, last_user_q = infer_history_context(history)
+        if inferred_scheme:
+            scheme = inferred_scheme
+            retrieval_query = f"{inferred_scheme} {question}"
+        elif last_user_q:
+            retrieval_query = f"{last_user_q} {question}"
 
     # Retrieve relevant chunks
-    hits = retrieve(question, scheme)
+    hits = retrieve(retrieval_query, scheme)
 
-    # No results found
-    if not hits:
-        return {
-            "answer": NOT_FOUND,
-            "sources": [],
-            "scheme": scheme
-        }
+    # Fallback query enrichment if a short follow-up missed similarity threshold
+    if (
+        (not hits or hits[0]["distance"] > MAX_DISTANCE)
+        and history
+        and FOLLOWUP_RE.search(question)
+    ):
+        inferred_scheme, last_user_q = infer_history_context(history)
+        if last_user_q and last_user_q not in retrieval_query:
+            hits = retrieve(f"{last_user_q} {question}", scheme or inferred_scheme)
+            if inferred_scheme and not scheme:
+                scheme = inferred_scheme
 
-    # ChromaDB uses cosine DISTANCE.
-    # Lower distance means a better match.
-    if hits[0]["distance"] > MAX_DISTANCE:
-
-        return {
-            "answer": NOT_FOUND,
-            "sources": [],
-            "scheme": scheme
-        }
+    # No results found or match too weak
+    if not hits or hits[0]["distance"] > MAX_DISTANCE:
+        return AIMessage(
+            content=NOT_FOUND,
+            additional_kwargs={"sources": [], "scheme": scheme},
+        )
 
     # Prepare numbered context
     context_parts = []
-
     for i, hit in enumerate(hits, start=1):
-
         metadata = hit["metadata"]
-
         context_parts.append(
             f"[{i}] "
             f"({metadata['scheme']}, "
@@ -422,33 +551,12 @@ def answer(question: str, scheme: str | None = None):
     context = "\n\n".join(context_parts)
 
     # Call Groq LLM
-    try:
-
-        response_text = generate_answer(
-            question,
-            context
-        )
-
-    except Exception as e:
-
-        print("OPenAi API error:", repr(e))
-
-        return {
-            "answer": (
-                "The AI service is currently unavailable. "
-                "Please try again later."
-            ),
-            "sources": [],
-            "scheme": scheme
-        }
+    response_text = generate_answer(question, context, history)
 
     # Prepare citations and source information
     sources = []
-
     for i, hit in enumerate(hits, start=1):
-
         metadata = hit["metadata"]
-
         sources.append({
             "ref": i,
             "scheme": metadata["scheme"],
@@ -456,20 +564,64 @@ def answer(question: str, scheme: str | None = None):
             "page": metadata["page"],
             "snippet": hit["text"][:300],
             "distance": round(hit["distance"], 4),
-            "similarity": round(hit["similarity"], 4)
+            "similarity": round(hit["similarity"], 4),
         })
 
-    return {
-        "answer": response_text,
-        "sources": sources,
-        "scheme": scheme
-    }
+    return AIMessage(
+        content=response_text,
+        additional_kwargs={"sources": sources, "scheme": scheme},
+    )
+
+
+rag_chain_with_history = RunnableWithMessageHistory(
+    RunnableLambda(_run_rag_turn),
+    get_session_history,
+    input_messages_key="question",
+    history_messages_key="history",
+)
+
+
+# Main RAG answer function (accepts optional session_id; isolated when omitted)
+def answer(
+    question: str,
+    scheme: str | None = None,
+    session_id: str | None = None,
+):
+    ephemeral = session_id is None
+    effective_session = session_id or f"ephemeral-{uuid4()}"
+
+    try:
+        ai_message = rag_chain_with_history.invoke(
+            {"question": question, "scheme": scheme},
+            config={"configurable": {"session_id": effective_session}},
+        )
+        return {
+            "answer": str(ai_message.content),
+            "sources": ai_message.additional_kwargs.get("sources", []),
+            "scheme": ai_message.additional_kwargs.get("scheme"),
+        }
+    except Exception as e:
+        print("OPenAi API error:", repr(e))
+        return {
+            "answer": (
+                "The AI service is currently unavailable. "
+                "Please try again later."
+            ),
+            "sources": [],
+            "scheme": normalize_scheme(scheme) if scheme else detect_scheme(question),
+        }
+    finally:
+        if ephemeral:
+            chat_store.pop(effective_session, None)
 
 
 # FastAPI application
+init_auth_db()
+init_chat_db()
+
 app = FastAPI(
     title="Government Schemes Assistant",
-    description="RAG application using ChromaDB and Groq LLM",
+    description="RAG application using ChromaDB, Groq LLM, and LangChain Chat History",
     version="1.0.0"
 )
 
@@ -483,26 +635,45 @@ app.add_middleware(
 )
 
 
-# Request schema
-class AskRequest(BaseModel):
+# Request schemas
+class SignupRequest(BaseModel):
+    name: str = Field(min_length=2, max_length=80)
+    email: str = Field(min_length=5, max_length=120)
+    password: str = Field(min_length=6, max_length=72)
 
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, value: str) -> str:
+        clean = value.strip().lower()
+        if not EMAIL_RE.match(clean):
+            raise ValueError("Please enter a valid email address.")
+        return clean
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=120)
+    password: str = Field(min_length=1, max_length=72)
+
+
+class AskRequest(BaseModel):
     question: str = Field(
         min_length=1,
         max_length=500
     )
-
     scheme: str | None = None
+    session_id: str | None = Field(default=None, max_length=100)
+
 
 @app.get("/")
 def home():
     return {
-        "message":"Srever is Running"
+        "message": "Srever is Running"
     }
+
 
 # Health endpoint
 @app.get("/health")
 def health():
-
     return {
         "status": "ok",
         "database": "ChromaDB",
@@ -512,10 +683,105 @@ def health():
     }
 
 
+# Auth endpoints
+@app.post("/auth/signup", status_code=201)
+def signup(req: SignupRequest):
+    user = create_user(req.name, req.email, req.password)
+    token = create_access_token(user)
+    return {
+        "token": token,
+        "user": user,
+    }
+
+
+@app.post("/auth/login")
+def login(req: LoginRequest):
+    user = authenticate_user(req.email, req.password)
+    if not user:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid email or password.",
+        )
+    token = create_access_token(user)
+    return {
+        "token": token,
+        "user": user,
+    }
+
+
+@app.get("/auth/me")
+def me(user: dict = Depends(get_current_user)):
+    return {"user": user}
+
+
+# Chat history endpoints
+@app.get("/chat/sessions")
+def get_sessions(user: dict = Depends(get_current_user)):
+    return {"sessions": list_user_sessions(user["id"])}
+
+
+@app.delete("/chat/sessions/{session_id}")
+def delete_session(
+    session_id: str,
+    user: dict = Depends(get_current_user),
+):
+    clean_session = session_id.strip()
+    if not clean_session:
+        raise HTTPException(status_code=400, detail="Invalid session id.")
+    user_session = make_user_session_id(user["id"], clean_session)
+    chat_store.pop(user_session, None)
+    delete_user_session(user["id"], clean_session)
+    return {"status": "deleted", "session_id": clean_session}
+
+
+@app.get("/chat/history")
+def get_history(
+    session_id: str | None = Query(default=None, max_length=100),
+    user: dict = Depends(get_current_user),
+):
+    raw_session = (session_id or "default").strip() or "default"
+    user_session = make_user_session_id(user["id"], raw_session)
+    history = get_session_history(user_session)
+    messages = []
+    for msg in history.messages:
+        if isinstance(msg, HumanMessage):
+            messages.append({
+                "role": "user",
+                "text": str(msg.content),
+                "sources": [],
+                "scheme": None,
+            })
+        elif isinstance(msg, AIMessage):
+            messages.append({
+                "role": "bot",
+                "text": str(msg.content),
+                "sources": msg.additional_kwargs.get("sources", []),
+                "scheme": msg.additional_kwargs.get("scheme"),
+            })
+    return {
+        "session_id": raw_session,
+        "messages": messages,
+    }
+
+
+@app.delete("/chat/history")
+def clear_history(
+    session_id: str | None = Query(default=None, max_length=100),
+    user: dict = Depends(get_current_user),
+):
+    raw_session = (session_id or "default").strip() or "default"
+    user_session = make_user_session_id(user["id"], raw_session)
+    chat_store.pop(user_session, None)
+    delete_user_session(user["id"], raw_session)
+    return {"status": "cleared"}
+
+
 # Ask endpoint
 @app.post("/ask")
-def ask(req: AskRequest):
-
+def ask(
+    req: AskRequest,
+    user: dict = Depends(get_current_user),
+):
     question = req.question.strip()
 
     if not question:
@@ -530,7 +796,23 @@ def ask(req: AskRequest):
             detail="Unsupported scheme name."
         )
 
-    return answer(
+    raw_session = (req.session_id or "default").strip() or "default"
+    user_session = make_user_session_id(user["id"], raw_session)
+    result = answer(
         question,
-        req.scheme
+        req.scheme,
+        session_id=user_session,
     )
+
+    if result["answer"] != "The AI service is currently unavailable. Please try again later.":
+        session_meta = save_chat_turn(
+            user_id=user["id"],
+            session_id=raw_session,
+            question=question,
+            answer_text=result["answer"],
+            sources=result["sources"],
+            scheme=result["scheme"],
+        )
+        result["session"] = session_meta
+
+    return result

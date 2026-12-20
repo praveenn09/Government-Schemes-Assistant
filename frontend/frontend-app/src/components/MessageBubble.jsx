@@ -5,11 +5,11 @@ import Sources from "./Sources";
 function Avatar({ error }) {
   return (
     <div
-      className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full ${
-        error ? "bg-amber-100 text-amber-600" : "bg-sky-100 text-indigo-700"
+      className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
+        error ? "bg-amber-100 text-amber-600" : "bg-indigo-50 text-indigo-800 ring-1 ring-indigo-100"
       }`}
     >
-      {error ? <TriangleAlert size={20} /> : <Bot size={22} />}
+      {error ? <TriangleAlert size={18} /> : <Bot size={19} />}
     </div>
   );
 }
@@ -18,7 +18,7 @@ export default function MessageBubble({ message, onRetry }) {
   if (message.role === "user") {
     return (
       <div className="flex justify-end">
-        <div className="max-w-[80%] whitespace-pre-wrap rounded-2xl bg-indigo-800 px-4 py-2.5 text-sm text-white shadow-sm">
+        <div className="max-w-[80%] whitespace-pre-wrap rounded-2xl rounded-br-sm bg-indigo-950 px-4 py-2.5 text-sm text-white shadow-xs">
           {message.text}
         </div>
       </div>
@@ -28,9 +28,9 @@ export default function MessageBubble({ message, onRetry }) {
   return (
     <div className="flex items-start gap-3">
       <Avatar error={message.error} />
-      <div className="min-w-0 max-w-[85%]">
+      <div className="min-w-0 max-w-[86%]">
         <div
-          className={`flex gap-3 rounded-2xl bg-white/95 px-5 py-4 text-sm text-slate-700 shadow-sm ${
+          className={`flex gap-3 rounded-2xl rounded-tl-sm border border-slate-200/80 bg-white px-5 py-4 text-sm text-slate-700 shadow-xs ${
             message.error ? "items-center" : "items-start"
           }`}
         >

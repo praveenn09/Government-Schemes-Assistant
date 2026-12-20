@@ -1,4 +1,6 @@
 .env
+.auth_secret
+auth.db
 __pycache__/
 venv/
 data/

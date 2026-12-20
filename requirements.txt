@@ -1,8 +1,11 @@
 pymupdf
 sentence-transformers
-faiss-cpu
+chromadb
+openai
 numpy
 fastapi
 uvicorn
-google-genai
 python-dotenv
+bcrypt
+itsdangerous
+langchain-core
