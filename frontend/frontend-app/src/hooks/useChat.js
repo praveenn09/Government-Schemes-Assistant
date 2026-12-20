@@ -12,12 +12,6 @@ const WELCOME = {
   sources: [],
 };
 
-function cleanResponse(text) {
-  return text
-    .replace(/\*\*/g, "")
-    .replace(/--+/g, "-");
-}
-
 export function useChat() {
   const [messages, setMessages] = useState([WELCOME]);
   const [loading, setLoading] = useState(false);
@@ -28,13 +22,10 @@ export function useChat() {
     setLoading(true);
     try {
       const data = await askQuestion(question);
-      // console.log(data.answer)
-      const new_data=cleanResponse(data.answer)
-      // console.log(new_data)
       const id = makeId();
       setMessages((m) => [
         ...m,
-        { id, role: "bot", text: new_data, sources: data.sources || [] },
+        { id, role: "bot", text: data.answer, sources: data.sources || [] },
       ]);
     } catch {
       const id = makeId();

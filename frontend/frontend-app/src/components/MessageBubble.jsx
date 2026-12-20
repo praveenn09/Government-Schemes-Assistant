@@ -1,4 +1,5 @@
 import { Bot, TriangleAlert, RotateCw } from "lucide-react";
+import MarkdownContent from "./MarkdownContent";
 import Sources from "./Sources";
 
 function Avatar({ error }) {
@@ -27,9 +28,15 @@ export default function MessageBubble({ message, onRetry }) {
   return (
     <div className="flex items-start gap-3">
       <Avatar error={message.error} />
-      <div className="max-w-[85%]">
-        <div className="flex items-center gap-3 rounded-2xl bg-white/90 px-4 py-3 text-sm text-slate-700 shadow-sm">
-          <p className="whitespace-pre-wrap">{message.text}</p>
+      <div className="min-w-0 max-w-[85%]">
+        <div
+          className={`flex gap-3 rounded-2xl bg-white/95 px-5 py-4 text-sm text-slate-700 shadow-sm ${
+            message.error ? "items-center" : "items-start"
+          }`}
+        >
+          <div className="min-w-0 flex-1">
+            <MarkdownContent text={message.text} />
+          </div>
           {message.error && (
             <button
               type="button"
