@@ -1,0 +1,17 @@
+.git
+.gitignore
+.vscode
+.env
+.auth_secret
+auth.db
+__pycache__
+*.pyc
+venv
+.venv
+data
+frontend
+node_modules
+eval.py
+ingest.py
+questions.json
+search_test.py
